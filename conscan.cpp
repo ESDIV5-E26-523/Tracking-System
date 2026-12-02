@@ -728,99 +728,6 @@ bool estimatePointingOffset(
 }
 
 
-// TEST
-
-/* int main()
-{
-    constexpr double powerRateHz = 100.0; // GNU Radio sample rate
-    constexpr double phaseRateHz = 20.0;  // Simulated Pico phase rate
-    constexpr double scanFreqHz  = 1.0;   // Revolutions per second
-
-    int sock = createUdpSocket(5005);
-    if (sock < 0)
-        return 1;
-
-    std::vector<TimedPower> power;
-    std::vector<TimedPhase> phase;
-
-    PowerBlock block;
-
-    // Offset phase sampling so it does not align exactly
-    // with GNU Radio's power measurements
-    double nextPhaseTime = 0.025;
-
-    printf("Listening for GNU Radio UDP measurements...\n");
-
-    while (receivePower(sock, block))
-    {
-        // 1. Store received GNU Radio power measurements
-        for (size_t i = 0; i < block.samples.size(); ++i)
-        {
-            double t =
-                static_cast<double>(block.firstSampleindex + i)
-                / powerRateHz;
-
-            power.push_back({t, block.samples[i]});
-        }
-
-        if (power.empty())
-            continue;
-
-        // 2. Simulate timestamped Pico phase measurements
-        while (nextPhaseTime <= power.back().timeSec)
-        {
-            double angleDeg = std::fmod(
-                360.0 * scanFreqHz * nextPhaseTime,
-                360.0
-            );
-
-            phase.push_back({nextPhaseTime, angleDeg});
-
-            nextPhaseTime += 1.0 / phaseRateHz;
-        }
-
-        // 3. Collect one complete revolution
-        ScanRevolution revolution{};
-
-        if (collectScanRevolution(power, phase, revolution))
-        {
-            printf("\nComplete revolution detected!\n");
-
-            printf(
-                "Start: %.3f s | End: %.3f s\n",
-                revolution.startTimeSec,
-                revolution.endTimeSec
-            );
-
-            printf(
-                "Synchronized samples: %zu\n",
-                revolution.samples.size()
-            );
-
-            // Display every 10th synchronized measurement
-            for (size_t i = 0; i < revolution.samples.size(); i += 10)
-            {
-                const auto& s = revolution.samples[i];
-
-                printf(
-                    "t=%.3f s | Power=%.4f | Phase=%.2f deg\n",
-                    s.time,
-                    s.power,
-                    s.phaseRad * 180.0 / PI
-                );
-            }
-
-            close(sock);
-            return 0;
-        }
-    }
-
-    close(sock);
-    return 1;
-} */
-
-
-// PRACTICAL IMPLEMENTATION
 
 static bool acceptableRevolution(const ScanRevolution& rev)
 {
@@ -917,10 +824,7 @@ void runConscan(
 
     std::mutex phaseMutex;
 
-    // --------------------------------------------------------
     // 1. Continuously receive ESP32 phase measurements.
-    // --------------------------------------------------------
-
     std::thread phaseThread([&]()
     {
         PhaseReceiver receiver;
@@ -969,10 +873,7 @@ void runConscan(
         running.store(false);
     });
 
-    // --------------------------------------------------------
     // 2. Continuously receive GNU Radio power measurements.
-    // --------------------------------------------------------
-
     PowerBlock block;
 
     bool firstPower = true;
@@ -1042,10 +943,8 @@ void runConscan(
         }
 
 
-        // ----------------------------------------------------
-        // 3. Process all available complete revolutions.
-        // ----------------------------------------------------
 
+        // 3. Process all available complete revolutions.
         while (running.load())
         {
             std::vector<TimedPhase> phaseSnapshot;
@@ -1153,10 +1052,7 @@ void runConscan(
 
 
 
-            // ------------------------------------------------
             // 4. Remove processed measurements.
-            // ------------------------------------------------
-
             auto powerEnd = std::lower_bound(
                 power.begin(),
                 power.end(),
@@ -1189,10 +1085,7 @@ void runConscan(
             }
         }
 
-        // ----------------------------------------------------
         // 5. Bound memory usage if a revolution is incomplete.
-        // ----------------------------------------------------
-
         auto now = std::chrono::steady_clock::now();
 
         double cutoff =
@@ -1230,10 +1123,7 @@ void runConscan(
         }
     }
 
-    // --------------------------------------------------------
     // 6. Stop and join the phase acquisition thread.
-    // --------------------------------------------------------
-
     running.store(false);
     phaseThread.join();
 
@@ -1243,73 +1133,5 @@ void runConscan(
 
 
 
-/* int main()
-{
-    // Identify actual Pico USB serial port
-    int fd = openSerialPort("/dev/ttyACM0");
-
-    if (fd < 0) {
-        return 1;
-    }
-
-    PhaseReceiver receiver;
-    PhaseSample sample;
-
-    printf("Listening for scan phase measurements...\n");
-
-    while (receivePhase(fd, receiver, sample))
-    {
-        printf(
-            "Phase: %.2f deg | Pico: %llu us | Host: %.6f s\n",
-            sample.phaseDeg,
-            (unsigned long long)sample.picoTimeUs,
-            sample.receiveTime
-        );
-    }
-
-    close(fd);
-    return 0;
-} */
 
 
-
-// UDP test only
-/* int main()
-{
-
-
-    int sock = createUdpSocket(5005);
-
-    if (sock < 0) {
-        return 1;
-    }
-
-    printf("Listening for UDP power measurements...\n");
-
-    PowerBlock block;
-
-    while (true) 
-    {
-        if (receivePower(sock, block))
-    {
-        printf(
-            "Received %zu samples, starting at index %llu\n",
-            block.samples.size(),
-            (unsigned long long)block.firstSampleindex
-        );
-
-        for (float power : block.samples)
-        {
-            printf("%.4f\n", power);
-        }
-
-    }
-
-
-}
-
-close(sock);
-return 0;
-
-}
- */
