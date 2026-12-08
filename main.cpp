@@ -20,6 +20,8 @@
 PointingState pointing;
 std::mutex pointingMutex;
 
+std::condition_variable pointingCV;
+uint64_t pointingGeneration = 0;
 
 
 
@@ -47,6 +49,31 @@ bool writeSerial(int fd, const char* data, size_t length)
     return true;
 }
 
+// Send a start or stop command to the ESP32 feed controller
+bool sendScanCommand(int fd, bool enable)
+{
+    if (fd < 0)
+        return false;
+
+    std::string command;
+
+    if (enable)
+        command = "SCAN_START\n";
+    else
+        command = "SCAN_STOP\n";
+
+    return writeSerial(fd, command.c_str(), command.size());
+}
+
+
+bool requestPhase(int fd)
+{
+    constexpr char command[] = "GET_PHASE\n";
+
+    return writeSerial(fd, command, sizeof(command) - 1);
+}
+
+
 
 // Send final AZ/EL motor targets to Pico
 bool sendTargetsToPico(int fd, double az, double el)
@@ -56,13 +83,18 @@ bool sendTargetsToPico(int fd, double az, double el)
 
     char command[80];
 
-    int length = std::snprintf(
-        command,
-        sizeof(command),
-        "AZ%.2f\nEL%.2f\n",
-        az,
-        el
-    );
+        // Convert conventional elevation to antenna mechanical elevation.
+        // SGP4: 0° = horizon, 90° = zenith
+        // Antenna: 0° = zenith, 90° = horizon
+        double mechanicalEl = 90.0 - el;
+
+        int length = std::snprintf(
+            command,
+            sizeof(command),
+            "AZ%.2f\nEL%.2f\n",
+            az,
+            mechanicalEl
+        );
 
     if (length < 0 ||
         static_cast<size_t>(length) >= sizeof(command))
@@ -152,7 +184,7 @@ void receivePicoEncoders(int fd)
         double t = firstHostTime +
             static_cast<double>(picoUs - firstPicoUs) / 1e6;
 
-        dc::rememberEncoder(t, azDeg, elDeg);
+        dc::rememberEncoder(t, azDeg, 90.0 - elDeg);
     }
 
     fclose(input);
@@ -286,7 +318,7 @@ int main(int argc, char* argv[])
 
     // TEST scaling factor only.
     // No physical antenna calibration has been performed.
-    constexpr double C_TEST = 0.805745;
+    constexpr double C_scan = 0.805745;
 
     std::atomic_bool scanRunning{true};
     // Scan-only mode starts processing immediately.
@@ -305,7 +337,7 @@ int main(int argc, char* argv[])
         runConscan(
             powerSock,
             phaseFd,
-            C_TEST,
+            C_scan,
             scanRunning,
             scanEnabled
         );
@@ -330,7 +362,7 @@ int main(int argc, char* argv[])
             runConscan,
             powerSock,
             phaseFd,
-            C_TEST,
+            C_scan,
             std::ref(scanRunning),
             std::ref(scanEnabled)
         );
@@ -361,6 +393,8 @@ int main(int argc, char* argv[])
 
     bool motorsActive = enableMotorCommands;
 
+    uint64_t lastGeneration = 0;
+
     // --------------------------------------------------------
     // 4. Main SGP4 target loop.
     // --------------------------------------------------------
@@ -385,14 +419,33 @@ int main(int argc, char* argv[])
             );
         }
 
-        PointingState current;
 
+PointingState current;
+
+bool newPrediction = false;
+
+{
+    std::unique_lock<std::mutex> lock(pointingMutex);
+
+    // Wait for a new SGP4 prediction.
+    // Timeout allows terminal commands to be processed.
+    newPrediction = pointingCV.wait_for(
+        lock,
+        std::chrono::milliseconds(50),
+        [&]()
         {
-            std::lock_guard<std::mutex> lock(pointingMutex);
-            current = pointing;
+            return pointingGeneration != lastGeneration;
         }
+    );
 
-        if (current.predictionValid)
+    if (newPrediction)
+    {
+        current = pointing;
+        lastGeneration = pointingGeneration;
+    }
+}
+
+if (newPrediction && current.predictionValid)
         {
             double targetAz = current.predictedAz;
             double targetEl = current.predictedEl;
@@ -465,8 +518,20 @@ int main(int argc, char* argv[])
 
                 if (command == "scan on")
                 {
-                    scanEnabled.store(true);
-                    printf("Conical scan processing enabled\n");
+                    if (!scanRunning.load())
+                    {
+                        printf("ESP32 communication unavailable\n");
+                    }
+                    else if (scanEnabled.load())
+                    {
+                        printf("Conical scan already requested\n");
+                    }
+                    else
+                    {
+                        scanEnabled.store(true);
+                        printf("Requesting feed rotation\n");
+                    }
+
                 }
                 else if (command == "scan off")
                 {
@@ -521,10 +586,7 @@ int main(int argc, char* argv[])
             }
         }
 
-        // Always sleep, even without a valid prediction.
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(500)
-        );
+
     }
 }
 
