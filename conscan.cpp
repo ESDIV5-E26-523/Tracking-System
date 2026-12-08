@@ -62,7 +62,7 @@ struct PhaseReceiver {
 
 constexpr double PI = 3.141592653589793;
 constexpr double TWO_PI = 2 * PI;
-
+constexpr double powerDelaySec = 0.0;
 
 
 
@@ -223,21 +223,128 @@ bool synchronizeMeasurements(
     return !synchronized.empty();
 }
 
+// Wait for an expected acknowledgement from the ESP32
+bool receiveAcknowledgement(
+    int fd,
+    PhaseReceiver& receiver,
+    const std::string& expected,
+    int timeoutMs = 100)
+{
+    char buffer[256];
+
+    // Establish maximum waiting time
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::milliseconds(timeoutMs);
+
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        // Check for a complete message
+        size_t end = receiver.pending.find('\n');
+
+        if (end != std::string::npos)
+        {
+            std::string line = receiver.pending.substr(0, end);
+            receiver.pending.erase(0, end + 1);
+
+            // Remove carriage return
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+
+            // Check for expected acknowledgement
+            if (line == expected)
+                return true;
+
+            // Check for error response
+            if (line.rfind("ERR,", 0) == 0)
+            {
+                printf("ESP32 error: %s\n", line.c_str());
+                return false;
+            }
+
+            // Ignore unrelated messages
+            continue;
+        }
+
+        // Calculate remaining timeout
+        auto remaining = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()
+            ).count();
+
+        if (remaining <= 0)
+            break;
+
+        // Wait for incoming serial data
+        pollfd pfd{fd, POLLIN, 0};
+
+        int ready = poll(&pfd, 1, static_cast<int>(remaining));
+
+        if (ready < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            perror("Serial poll failed");
+            return false;
+        }
+
+        if (ready == 0)
+            break;
+
+        if (!(pfd.revents & POLLIN))
+            return false;
+
+        // Read incoming serial data
+        ssize_t bytesReceived = read(fd, buffer, sizeof(buffer));
+
+        if (bytesReceived < 0 && errno == EINTR)
+            continue;
+
+        if (bytesReceived <= 0)
+            return false;
+
+        // Append received bytes to existing buffer
+        receiver.pending.append(buffer, bytesReceived);
+
+        if (receiver.pending.size() > 1024)
+        {
+            receiver.pending.clear();
+            return false;
+        }
+    }
+
+    printf("ESP32 acknowledgement timeout\n");
+    return false;
+}
 
 
 bool receivePhase(
     int fd,
     PhaseReceiver& receiver,
     PhaseSample& sample,
-    const std::atomic_bool* running = nullptr)
+    const std::atomic_bool* running = nullptr,
+    int timeoutMs = -1)
 {
     char buffer[256];
+    // Establish deadline for receiving a complete phase measurement
+    auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(timeoutMs);
 
     while(true)
     {
 
     if (running && !running->load())
         return false;
+
+
+        // Check whether the response deadline has been exceeded
+        if (timeoutMs >= 0 &&
+            std::chrono::steady_clock::now() >= deadline)
+        {
+            printf("ESP32 phase response timeout\n");
+            return false;
+        }
+
 
         // Check for completed line
         size_t end = receiver.pending.find('\n');
@@ -283,11 +390,29 @@ bool receivePhase(
         }
 
 
-        // Wait up to 100 ms for serial data.
-        // This allows us to check the shutdown flag regularly.
-        pollfd pfd{fd, POLLIN, 0};
+// Default polling interval for checking the shutdown flag
+int waitMs = 100;
 
-        int ready = poll(&pfd, 1, 100);
+// Limit polling time to the remaining response time
+if (timeoutMs >= 0)
+{
+    auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()
+    ).count();
+
+    if (remaining <= 0)
+    {
+        printf("ESP32 phase response timeout\n");
+        return false;
+    }
+
+    waitMs = std::min(100, static_cast<int>(remaining));
+}
+
+// Wait for incoming serial data
+pollfd pfd{fd, POLLIN, 0};
+
+        int ready = poll(&pfd, 1, waitMs);
 
         if (ready < 0)
         {
@@ -729,6 +854,7 @@ bool estimatePointingOffset(
 
 
 
+
 static bool acceptableRevolution(const ScanRevolution& rev)
 {
     const double duration =
@@ -824,7 +950,10 @@ void runConscan(
 
     std::mutex phaseMutex;
 
+    // --------------------------------------------------------
     // 1. Continuously receive ESP32 phase measurements.
+    // --------------------------------------------------------
+    std::atomic_bool scanActive{false};
     std::thread phaseThread([&]()
     {
         PhaseReceiver receiver;
@@ -836,14 +965,99 @@ void runConscan(
         uint64_t lastDeviceTime = 0;
         double hostStart = 0.0;
 
-        while (running.load() &&
-               receivePhase(phaseFd, receiver, sample, &running))
+        // Phase measurement polling period (50 Hz)
+        const auto pollingPeriod = std::chrono::milliseconds(20);
+
+        // Scheduled time of the next phase request
+        auto nextPoll = std::chrono::steady_clock::now();
+
+        while (running.load())
         {
-            // Establish approximate ESP32-to-host timebase.
-            // Reinitialize if the ESP32 timestamp resets.
-            if (firstPhase ||
-                sample.picoTimeUs < lastDeviceTime)
+
+            // Start feed rotation if requested
+            if (processingEnabled.load() && !scanActive.load())
             {
+                if (!sendScanCommand(phaseFd, true) || 
+                    !receiveAcknowledgement(phaseFd, receiver, "OK,STARTED"))
+                {
+                    printf("Failed to start feed rotation\n");
+                    sendScanCommand(phaseFd, false);
+                    break;
+                }
+
+                scanActive.store(true);
+                // Start polling immediately when scanning is activated
+                nextPoll = std::chrono::steady_clock::now();
+
+                printf("Feed Rotation Started\n");
+
+            }
+
+            // Stop feed rotation if requested
+            else if (!processingEnabled.load() && scanActive.load())
+            {
+                if (!sendScanCommand(phaseFd, false) || 
+                    !receiveAcknowledgement(phaseFd, receiver, "OK,STOPPED"))
+                {
+                    printf("Failed to confirm feed rotation stop\n");
+                    break;
+                }
+
+                scanActive.store(false);
+
+                // Reset Time Synchronization for the next scan
+                firstPhase = true;
+
+                // Clear Previous phase measurements
+                {
+                    std::lock_guard<std::mutex> lock(phaseMutex);
+                    phase.clear();
+                }
+
+                printf("Feed Rotation Stopped\n");
+            }
+
+
+                // Wait while scanning is inactive
+                if (!scanActive.load())
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    continue;
+                }
+
+                // Wait until the next scheduled phase request
+                std::this_thread::sleep_until(nextPoll);
+
+                // Schedule the following phase request
+                nextPoll += pollingPeriod;
+
+                // Prevent accumulated delays from causing bursts of requests
+                if (nextPoll < std::chrono::steady_clock::now())
+                {
+                    nextPoll = std::chrono::steady_clock::now() + pollingPeriod;
+                }
+
+                // Check whether scanning was disabled while waiting
+                if (!processingEnabled.load() || !running.load())
+                    continue;
+
+                // TODO: Send GET_PHASE request
+                if (!requestPhase(phaseFd)) {
+                    printf("Failed to request feed phase\n");
+                    break;
+                }
+
+                if (!receivePhase(phaseFd, receiver, sample, &running, 100))
+                {
+                    printf("Failed to receive feed phase\n");
+                    break;
+                }
+
+                // Establish approximate ESP32-to-host timebase.
+                // Reinitialize if the ESP32 timestamp resets.
+                if (firstPhase ||
+                    sample.picoTimeUs < lastDeviceTime)
+                {
                 deviceStart = sample.picoTimeUs;
                 hostStart = sample.receiveTime;
 
@@ -873,7 +1087,10 @@ void runConscan(
         running.store(false);
     });
 
+    // --------------------------------------------------------
     // 2. Continuously receive GNU Radio power measurements.
+    // --------------------------------------------------------
+
     PowerBlock block;
 
     bool firstPower = true;
@@ -909,7 +1126,7 @@ void runConscan(
                 if (firstPower)
                 {
                     powerStartTime = block.receiveTime -
-                        (block.samples.size() - 1) / powerRateHz;
+                        (block.samples.size() - 1) / powerRateHz - powerDelaySec;
 
                     powerStartIndex = block.firstSampleindex;
                     firstPower = false;
@@ -943,8 +1160,10 @@ void runConscan(
         }
 
 
-
+        // ----------------------------------------------------
         // 3. Process all available complete revolutions.
+        // ----------------------------------------------------
+
         while (running.load())
         {
             std::vector<TimedPhase> phaseSnapshot;
@@ -1052,7 +1271,10 @@ void runConscan(
 
 
 
+            // ------------------------------------------------
             // 4. Remove processed measurements.
+            // ------------------------------------------------
+
             auto powerEnd = std::lower_bound(
                 power.begin(),
                 power.end(),
@@ -1085,7 +1307,10 @@ void runConscan(
             }
         }
 
+        // ----------------------------------------------------
         // 5. Bound memory usage if a revolution is incomplete.
+        // ----------------------------------------------------
+
         auto now = std::chrono::steady_clock::now();
 
         double cutoff =
@@ -1123,12 +1348,17 @@ void runConscan(
         }
     }
 
+    // --------------------------------------------------------
     // 6. Stop and join the phase acquisition thread.
+    // --------------------------------------------------------
+
     running.store(false);
     phaseThread.join();
 
     printf("Conical scan acquisition stopped\n");
 }
+
+
 
 
 
