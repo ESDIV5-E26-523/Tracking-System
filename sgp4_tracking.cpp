@@ -856,85 +856,6 @@ bool updateOrbit(
 }
 
 
-// Continously propagate the orbit and todo: apply corrections
-
-// OLD
-/* void trackingTask(const Orbit& original) {
-
-    using namespace std::chrono;
-
-    constexpr int TRACK_INTERVAL_MS = 500;
-
-    // Keep a copy of the orbital elements for future corrections
-    Orbit corrected = original;
-
-    // Initialize the SGP4 model from those orbital elements
-    elsetrec model{};
-
-    if (!initializeSGP4(corrected, model))
-    {
-        std::printf("Error initializing SGP4 for tracking.\n");
-        return;
-    }
-
-    auto nextUpdate = steady_clock::now(); 
-    
-while (true)
-{
-    // Current UTC time
-    double jd = currentJulianDate();
-
-    // Important: Time elapsed since the TLE epoch [minutes]
-    double minutesSinceEpoch =
-        (jd - corrected.epochJD) * 1440.0; // julian date now minus julian date of epoch * 1440 to convert days to minutes
-
-    // Propagate the satellite to the CURRENT time
-    double r[3], v[3];
-
-    if (!propagate(model, minutesSinceEpoch, r, v))
-    {
-        std::printf("SGP4 propagation failed\n");
-        break;
-    }
-
-    // Calculate current predicted azimuth/elevation
-    lookAngles angles = calculateAzEl(r, jd);
-
-    // Publish updated direction
-    {
-        std::lock_guard<std::mutex> lock(pointingMutex);
-
-        pointing.predictedAz = angles.azimuth;
-        pointing.predictedEl = angles.elevation;
-        pointing.predictionValid = true;
-    }
-
-    std::time_t now = std::time(nullptr);
-    std::tm utc{};
-    gmtime_r(&now, &utc);
-
-    char timeString[32];
-    std::strftime(
-        timeString, sizeof(timeString),
-        "%Y-%m-%d %H:%M:%S UTC", &utc
-    );
-
-    std::printf(
-        "%s | AZ = %.3f | EL = %.3f | Range = %.1f km\n",
-        timeString,
-        angles.azimuth,
-        angles.elevation,
-        angles.range
-    );
-
-    nextUpdate += milliseconds(TRACK_INTERVAL_MS);
-    std::this_thread::sleep_until(nextUpdate);
-
-    if (steady_clock::now() > nextUpdate)
-        nextUpdate = steady_clock::now();
-}
-    
-    */
 
 
 // NEW
@@ -942,7 +863,7 @@ void trackingTask(int noradId)
 {
     using namespace std::chrono;
 
-    constexpr int TRACK_INTERVAL_MS = 500;
+    constexpr int TRACK_INTERVAL_MS = 50;
     constexpr int TLE_CHECK_INTERVAL_MS = 5000;
 
     // Original orbital parameters extracted from the latest TLE.
@@ -1154,6 +1075,12 @@ void trackingTask(int noradId)
         // 2. Calculate time since TLE epoch
         // -----------------------------------
 
+        
+        // Predict the satellite slightly into the future.
+        // TEST: Lookahead to help the antenna follow a moving target.
+        constexpr double LOOKAHEAD_SECONDS = 2.0;
+
+        
         double jd = currentJulianDate();
 
         double minutesSinceEpoch =
@@ -1196,6 +1123,10 @@ void trackingTask(int noradId)
                     pointing.correctionValid = false;
 
                 }
+
+                // Indicate that a new prediction is available
+                ++pointingGeneration;
+
             }
 
 /*             std::printf(
@@ -1216,8 +1147,13 @@ void trackingTask(int noradId)
 
             pointing.predictionValid = false;
             pointing.correctionValid = false;
+
+            ++pointingGeneration;
         }
 
+        // Notify the main thread of the updated state
+        pointingCV.notify_one();
+        
         // -----------------------------------
         // 5. Wait until next propagation
         // -----------------------------------
@@ -1240,118 +1176,7 @@ void runSgp4(int noradId)
     trackingTask(noradId);
 }
 
-// OLD
-/* void runSgp4()
-{
-    // Receive TLE lines from a file
-    std::ifstream TLEfile("tle.txt");
 
-    std::string line1, line2;
-
-    if (!std::getline(TLEfile, line1) || 
-        !std::getline(TLEfile, line2))
-    {
-        std::printf("Error reading TLE from file.\n");
-        return;
-    }
-
-    // Remove optional window line endings
-    if (!line1.empty() && line1.back() == '\r') 
-        line1.pop_back();
-    if (!line2.empty() && line2.back() == '\r') 
-        line2.pop_back();
-
-    Orbit orbit{};
-
-    if (!parseTLE(line1, line2, orbit))
-    {
-        std::printf("Error parsing TLE.\n");
-        return;
-    }
-
-    std::printf(
-    "NORAD: %s | TLE epoch: %.8f JD\n",
-    orbit.satnum,
-    orbit.epochJD
-);
-
-    // Start continuous tracking using the TLE-derived orbit.
-    trackingTask(orbit);
-
-    return; */
-
-
-
-
-
-
-/*     // Initialize the SGP4 propagator
-    elsetrec model{};
-
-    if (!initializeSGP4(orbit, model))
-    {
-        std::printf("Error initializing SGP4.\n");
-        return 1;
-    }
-
-    std::printf("Inclination: %.6f rad\n", orbit.i);
-    std::printf("RAAN:        %.6f rad\n", orbit.Omega);
-    std::printf("Eccentricity: %.8f\n", orbit.e);
-    std::printf("Arg. perigee: %.6f rad\n", orbit.omega);
-    std::printf("Mean anomaly: %.6f rad\n", orbit.M);
-    std::printf("Mean motion: %.8f rad/min\n", orbit.n);
-
-    double r[3], v[3];
-
-    // Propagate at 0, 5 and 10 minutes since epoch
-    for (double t = 0; t <= 10; t += 5)
-    {
-        if (!propagate(model, t, r, v))
-        {
-            std::printf("Propagation failed\n");
-            return 1;
-        }
-
-        // calculate Julian date of the propagation time
-        double jd = orbit.epochJD + t / (24.0 * 60.0); // Convert minutes to days
-
-        // convert sattelite position to into Az/el
-        lookAngles angles = calculateAzEl(r, jd);
-
-
-        std::printf(
-            "\nt = %.1f min\n"
-            "r = [%.3f, %.3f, %.3f] km\n"
-            "v = [%.6f, %.6f, %.6f] km/s\n"
-            "Azimuth:   %.3f deg\n"
-            "Elevation: %.3f deg\n"
-            "Range:     %.3f km\n",
-            t,
-            r[0], r[1], r[2],
-            v[0], v[1], v[2],
-            angles.azimuth, angles.elevation, angles.range
-);
-    }
-
-    // 4. Demonstrate a future orbital correction.
-    // This is only an example, not a DC solution.
-    Orbit corrected = orbit;
-    corrected.M += 0.01 * PI / 180.0; // Adjust mean anomaly by 0.01 deg
-
-    // Reinitialize directly from the corrected variables.
-    if (!initializeSGP4(corrected, model))
-        return 1;
-
-    if (!propagate(model, 10.0, r, v))
-        return 1;
-
-    std::printf(
-        "\nAfter correction at t = 10 min:\n"
-        "r = [%.3f, %.3f, %.3f] km\n",
-        r[0], r[1], r[2]
-    );
-
-    return 0; */
 
 
 
