@@ -59,6 +59,10 @@ int openSerialPort(const char* port);
 void logPowerMeasurements(int sock);
 void logPhaseMeasurements(int fd);
 
+// Send a start or stop command to the ESP32 feed controller
+bool sendScanCommand(int fd, bool enable);
+bool requestPhase(int fd);
+
 // Synchronization
 bool synchronizeMeasurements(
     const std::vector<TimedPower>& power,
