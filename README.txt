@@ -18,7 +18,7 @@ g++ -std=c++17 -O2 -pthread \
 
 
 Conscan only:
-./ground_host scan /dev/ttys011
+./ground_host scan /dev/ESP_PORT_NAME
 
 TLE tracking only:
 ./ground_host track 48970
@@ -27,10 +27,18 @@ enable motors:
 ./ground_host track 48970 --motors
 
 Combined:
-./ground_host combined 48970 /dev/ttys011
+./ground_host combined 48970 /dev/ESP_PORT_NAME --motors
+can also specify both ports:
+PICO_PORT=/dev/PICO_PORT_NAME ./ground_host combined 48970 /dev/ttyUSB0 --motors
+
 starts with scan disabled, control with:
 scan on 
 scan off
+
+make conscan actually do something with:
+rf on
+or not:
+rf off
 
 differential correction:
 dc on
