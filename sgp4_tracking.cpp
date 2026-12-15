@@ -1057,7 +1057,7 @@ void trackingTask(int noradId)
 
                 // Maximum allowed RF correction.
                 // Initial safety value, not yet calibrated.
-                constexpr double MAX_RF_CORRECTION_DEG = 1.0;
+                constexpr double MAX_RF_CORRECTION_DEG = 10.0;
 
                 // Only accept plausible pointing corrections.
                 if (correctionMagnitude <= MAX_RF_CORRECTION_DEG &&
