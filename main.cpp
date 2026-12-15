@@ -12,9 +12,16 @@
 #include <mutex>
 #include <poll.h>
 #include <iostream>
-#include "dc_runtime.hpp"
+#include <termios.h>           // tcflush, TCIFLUSH
+#include <condition_variable>  // std::condition_variable
 
+#include <algorithm>
+#include <cstdlib>
+#include <sys/socket.h>
+
+#include "dc_runtime.hpp"
 #include "conscan.hpp"
+
 
 // Shared pointing state between threads
 PointingState pointing;
@@ -48,6 +55,80 @@ bool writeSerial(int fd, const char* data, size_t length)
 
     return true;
 }
+
+static bool requestPicoPosition(int fd, double& azDeg, double& mechanicalElDeg)
+{
+    using namespace std::chrono;
+
+    constexpr char request[] = "GET_POS\n";
+
+    // This descriptor has one reader in scan-only mode.
+    // Discard any old startup text or partial reply before the new request.
+    if (tcflush(fd, TCIFLUSH) != 0 ||
+        !writeSerial(fd, request, sizeof(request) - 1))
+        return false;
+
+    const auto deadline = steady_clock::now() + milliseconds(300);
+    std::string line;
+
+    for (;;)
+    {
+        const auto remaining =
+            ceil<milliseconds>(deadline - steady_clock::now()).count();
+
+        if (remaining <= 0)
+            return false;
+
+        pollfd input{fd, POLLIN, 0};
+        const int ready = poll(&input, 1, static_cast<int>(remaining));
+
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready <= 0 || !(input.revents & POLLIN))
+            return false;
+
+        char chunk[128];
+        const ssize_t count = read(fd, chunk, sizeof(chunk));
+
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            return false;
+
+        for (ssize_t i = 0; i < count; ++i)
+        {
+            const char c = chunk[i];
+            if (c == '\r')
+                continue;
+
+            if (c != '\n')
+            {
+                if (line.size() >= 160)
+                    return false;
+                line.push_back(c);
+                continue;
+            }
+
+            if (line.rfind("ERR,", 0) == 0)
+                return false;
+
+            if (line.rfind("POS,", 0) == 0)
+            {
+                unsigned long long sampleUs = 0;
+                char extra;
+                return std::sscanf(line.c_str(), "POS,%llu,%lf,%lf%c",
+                                   &sampleUs, &azDeg, &mechanicalElDeg,
+                                   &extra) == 3 &&
+                       sampleUs != 0 &&
+                       std::isfinite(azDeg) &&
+                       std::isfinite(mechanicalElDeg);
+            }
+
+            line.clear();
+        }
+    }
+}
+
 
 // Send a start or stop command to the ESP32 feed controller
 bool sendScanCommand(int fd, bool enable)
@@ -86,7 +167,7 @@ bool sendTargetsToPico(int fd, double az, double el)
         // Convert conventional elevation to antenna mechanical elevation.
         // SGP4: 0° = horizon, 90° = zenith
         // Antenna: 0° = zenith, 90° = horizon
-        double mechanicalEl = 90.0 - el;
+        double mechanicalEl = -(90.0 - el);
 
         int length = std::snprintf(
             command,
@@ -116,9 +197,11 @@ bool sendTargetsToPico(int fd, double az, double el)
 } */
 
 
+double currentJulianDate();
+
 // Receive timestamped antenna angle from the Pico.
 // Format: POS,<timestamp_us>,<az_enc>,<el_enc>
-void receivePicoEncoders(int fd)
+/* void receivePicoEncoders(int fd)
 {
     FILE* input = fdopen(fd, "r");
 
@@ -188,8 +271,219 @@ void receivePicoEncoders(int fd)
     }
 
     fclose(input);
-}
+} */
 
+static int runStep(int argc, char** argv)
+{
+    using namespace std::chrono_literals;
+
+    auto fail = [](const char* msg)
+    {
+        std::puts(msg);
+        return 1;
+    };
+
+    bool motors = false;
+    bool log = false;
+
+    // Read optional command-line arguments
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::string flag = argv[i];
+
+        if (flag == "--motors")
+            motors = true;
+        else
+            return fail("Usage: ground_host step [--motors]");
+    }
+
+
+
+    // Connect to GNU Radio and Pico
+    const char* port = std::getenv("PICO_PORT");
+
+    int sock = createUdpSocket(5005);
+
+    if (sock < 0)
+        return 1;
+
+    int pico = openSerialPort(
+        port ? port : "/dev/ttyACM0"
+    );
+
+    if (pico < 0)
+        return 1;
+
+    // Request encoder position, retry once if necessary
+    auto position = [&](double& az, double& el)
+    {
+        return requestPicoPosition(pico, az, el) ||
+               requestPicoPosition(pico, az, el);
+    };
+
+    // Obtain initial antenna position
+    double center;
+    double mechanicalEl;
+
+    if (!position(center, mechanicalEl))
+        return fail("GET_POS failed");
+
+    // Maintain initial elevation throughout tracking
+    double skyEl = 90.0 + mechanicalEl;
+
+
+    // Move antenna if requested and measure received power
+    auto measure = [&](double targetAz, double targetEl,
+                   bool move, double& p)
+    {
+        if (move)
+        {
+            if (!motors || !sendTargetsToPico(pico, targetAz, targetEl))
+            {
+                return false;
+            }
+
+            // Allow antenna to settle
+            std::this_thread::sleep_for(2000ms);
+        }
+
+        // Verify actual antenna position
+        double az, el;
+
+        if (!position(az, el))
+            return false;
+
+        if (motors &&
+            (std::abs(az - targetAz) > 0.20 ||
+            std::abs((90.0 + el) - targetEl) > 0.20))
+        {
+            return false;
+        }
+
+        // Discard UDP packets received during movement
+        char drop;
+
+        while (recv(sock, &drop, 1, MSG_DONTWAIT) >= 0)
+        {
+        }
+
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return false;
+
+        // Calculate 15 separate packet averages
+        constexpr int packetCount = 15;
+        double means[packetCount]{};
+
+        // Skip the first packet after settling
+        for (int i = -1; i < packetCount; ++i)
+        {
+            pollfd fd{sock, POLLIN, 0};
+
+            PowerBlock b;
+
+            if (poll(&fd, 1, 1200) <= 0 ||
+                !(fd.revents & POLLIN) ||
+                !receivePower(sock, b) ||
+                b.samples.size() != 10)
+            {
+                return false;
+            }
+
+            if (i < 0)
+                continue;
+
+            for (float v : b.samples)
+            {
+                if (!std::isfinite(v) || v < 0)
+                    return false;
+
+                means[i] += v / 10.0;
+
+                if (log)
+                {
+                    std::printf(
+                        "RX,%.6f,%.3f,%.8e\n",
+                        b.receiveTime, az, v
+                    );
+                }
+            }
+        }
+
+        // Select median packet average to reduce sensitivity to short interference bursts
+        std::sort(means, means + packetCount);
+        p = means[packetCount / 2];
+
+        std::printf(
+            "STEP | AZ=%.3f EL_sky=%.3f P=%.8e\n",
+            az, 90 + el, p
+        );
+
+        std::fflush(stdout);
+
+        // Stop tracking if signal disappears
+        return true;
+    };
+
+
+    // Initial search direction and step size
+    double p;
+
+    // Independent search directions
+    double dirAz = 1.0;
+    double dirEl = 1.0;
+
+    // Start by searching in azimuth
+    bool searchAz = true;
+
+    // Measure initial received power
+    do
+    {
+        if (!measure(center, skyEl, false, p))
+            return fail("STEP | Measurement failed");
+
+    } while (!motors);
+
+    // Continuous step tracking
+    for (;;)
+    {
+        double trial;
+        double targetAz = center;
+        double targetEl = skyEl;
+
+        // Move one degree along the selected axis
+        if (searchAz)
+            targetAz += dirAz;
+        else
+            targetEl += dirEl;
+
+        // Measure power at the new position
+        if (!measure(targetAz, targetEl, true, trial))
+            return fail("STEP | Measurement failed");
+
+        // Accept position if power increases by more than 10%
+        if (trial > 1.10 * p)
+        {
+            center = targetAz;
+            skyEl = targetEl;
+            p = trial;
+        }
+        else
+        {
+            // Return to previous position
+            if (!measure(center, skyEl, true, p))
+                return fail("STEP | Return failed");
+
+            // Reverse the selected search direction
+            if (searchAz)
+                dirAz = -dirAz;
+            else
+                dirEl = -dirEl;
+        }
+
+        // Alternate between azimuth and elevation
+        searchAz = !searchAz;
+    }
+}
 
 int main(int argc, char* argv[])
 {
@@ -202,9 +496,10 @@ int main(int argc, char* argv[])
         std::printf(
             "Usage:\n"
             "  %s track <NORAD_ID> [--motors]\n"
-            "  %s scan <ESP32_PORT>\n"
-            "  %s combined <NORAD_ID> <ESP32_PORT> [--motors]\n",
-            argv[0], argv[0], argv[0]
+            "  %s scan <ESP32_PORT> [--motors]\n"
+            "  %s combined <NORAD_ID> <ESP32_PORT> [--motors]\n"
+            "  %s step [--motors]\n",
+            argv[0], argv[0], argv[0], argv[0]
         );
     };
 
@@ -215,6 +510,12 @@ int main(int argc, char* argv[])
     }
 
     const std::string mode = argv[1];
+
+    // Received power based step tracking
+    if (mode == "step")
+    {
+        return runStep(argc, argv);
+    }
 
     const bool tracking =
         mode == "track" || mode == "combined";
@@ -231,16 +532,26 @@ int main(int argc, char* argv[])
     const int requiredArgs =
         mode == "combined" ? 4 : 3;
 
-    const bool enableMotorCommands =
-        tracking &&
-        argc == requiredArgs + 1 &&
-        std::string(argv[requiredArgs]) == "--motors";
-
-    if (argc != requiredArgs &&
-        !(argc == requiredArgs + 1 && enableMotorCommands))
+    if (argc < requiredArgs)
     {
         usage();
         return 1;
+    }
+
+    bool enableMotorCommands = false;
+    bool logSamples = false;
+
+    for (int i = requiredArgs; i < argc; ++i)
+    {
+        const std::string option = argv[i];
+
+        if (option == "--motors")
+            enableMotorCommands = true;
+        else
+        {
+            usage();
+            return 1;
+        }
     }
 
     // --------------------------------------------------------
@@ -298,7 +609,7 @@ int main(int argc, char* argv[])
         }
     }
 
-    if (mode == "combined" || enableMotorCommands)
+    if (scanning || enableMotorCommands)
     {
         // Use a virtual Pico port for testing when specified.
         // Otherwise use the real Pico USB serial port.
@@ -318,7 +629,19 @@ int main(int argc, char* argv[])
 
     // TEST scaling factor only.
     // No physical antenna calibration has been performed.
-    constexpr double C_scan = 0.805745;
+    constexpr double hpbwDeg = 3.2;
+    const double mu = 4.0 * std::log(2.0);
+    const double p0 = 0.000001845;  // Reference power level (W)
+    const double scanRadiusDeg = 0.25;  // Scan radius (degrees)
+
+
+    const double C_scan =
+        2.0 * p0 * mu * scanRadiusDeg / (hpbwDeg * hpbwDeg);
+
+/*     const double C_scan =
+        2.0 * p0 * mu * scanRadiusDeg / (hpbwDeg * hpbwDeg)
+        * std::exp(-mu * scanRadiusDeg * scanRadiusDeg
+                / (hpbwDeg * hpbwDeg)); */
 
     std::atomic_bool scanRunning{true};
     // Scan-only mode starts processing immediately.
@@ -329,34 +652,126 @@ int main(int argc, char* argv[])
     // MODE A: CONSCAN ONLY
     // --------------------------------------------------------
 
-    if (!tracking)
+        if (!tracking)
+        {
+            std::puts("Mode: CONSCAN only");
+
+    bool motorsActive = enableMotorCommands;
+
+
+    ScanOffsetHandler handleOffset =
+        [&](const ScanRevolution& rev, const ConscanOffset& offset)
     {
-        std::printf("Mode: Conical scan only\n");
 
-        // No TLE updating, SGP4, or Pico motor commands.
-        runConscan(
-            powerSock,
-            phaseFd,
-            C_scan,
-            scanRunning,
-            scanEnabled
-        );
+        double az = 0.0;
+        double mechanicalEl = 0.0;
 
-        close(phaseFd);
-        close(powerSock);
+        if (!requestPicoPosition(picoFd, az, mechanicalEl))
+        {
+            std::puts("SCAN: GET_POS failed; skipping correction");
+            return;
+        }
 
-        return 0;
-    }
+        // Work in sky elevation. The mirrored Pico axis is zero at zenith.
+        const double skyEl = 90.0 + mechanicalEl;
+        const double targetEl = skyEl + offset.s_e;
+
+        // The Pico's AZ command handler uses signed mechanical setpoints.
+        // Keep the correction near the measured position.
+        const double targetAz = az + offset.s_a;
+
+        std::printf(
+            "SCAN | measured AZ=%.3f EL_sky=%.3f | "
+            "offset AZ=%+.3f EL=%+.3f | target AZ=%.3f EL_sky=%.3f\n",
+            az, skyEl, offset.s_a, offset.s_e, targetAz, targetEl);
+
+        if (!motorsActive)
+            return;
+
+        if (!std::isfinite(targetAz) || !std::isfinite(targetEl) ||
+            targetEl < 10.0 || targetEl > 90.0)
+        {
+            std::puts("SCAN: target outside elevation range or invalid");
+            return;
+        }
+
+        // Apply existing AZ travel limits here as well, if they are enforced in the host.
+        if (!sendTargetsToPico(picoFd, targetAz, targetEl))
+        {
+            std::puts("SCAN: Pico write failed; motor output disabled");
+            motorsActive = false;
+            return;
+        }
+
+    };
+
+    runConscan(powerSock, phaseFd, C_scan, scanRunning, scanEnabled,
+            logSamples, handleOffset);
+
+    close(picoFd);
+    close(phaseFd);
+    close(powerSock);
+    return 0;
+        }
 
     // --------------------------------------------------------
     // MODE B/C: TRACKING, optionally with CONSCAN
     // --------------------------------------------------------
 
+
+    std::mutex picoIo;
     std::thread scanThread;
 
     if (scanning)
     {
         std::printf("Mode: Combined tracking and conscan\n");
+
+        // Called after each valid feed revolution
+        ScanOffsetHandler onCombined =
+            [&](const ScanRevolution&,
+                const ConscanOffset& offset)
+        {
+            double az;
+            double mechanicalEl;
+
+            std::lock_guard<std::mutex> lock(picoIo);
+
+            if (!scanEnabled || !scanRunning)
+                return;
+
+            // Request current antenna position
+            if (!requestPicoPosition(picoFd, az, mechanicalEl))
+            {
+                std::puts("RF: GET_POS failed, skipping this scan");
+                return;
+            }
+
+            // Current observation time
+            const double jd = currentJulianDate();
+
+            if (!scanEnabled || !scanRunning)
+                return;
+
+            // Add CONSCAN offsets to measured antenna position
+            const double observedAz = az + offset.s_a;
+
+            const double observedEl =
+                90.0 + mechanicalEl + offset.s_e;
+
+            // Store observation for RF tracking and DC
+            if (dc::publishObservation(
+                    {jd, observedAz, observedEl}))
+            {
+                std::printf(
+                    "RF | POS %.3f %.3f | observed %.3f %.3f\n",
+                    az, 90.0 + mechanicalEl,
+                    observedAz, observedEl);
+            }
+            else
+            {
+                std::puts("RF: invalid observation");
+            }
+        };
 
         scanThread = std::thread(
             runConscan,
@@ -364,28 +779,15 @@ int main(int argc, char* argv[])
             phaseFd,
             C_scan,
             std::ref(scanRunning),
-            std::ref(scanEnabled)
+            std::ref(scanEnabled),
+            logSamples,
+            onCombined
         );
     }
     else
     {
         std::printf("Mode: TLE tracking only\n");
     }
-
-    // Receive physical antenna position independently of motor commands.
-        if (scanning && picoFd >= 0)
-        {
-            // Give the receiver its own descriptor for reading.
-            int readFd = dup(picoFd);
-
-            if (readFd < 0)
-            {
-                perror("Could not duplicate Pico serial descriptor");
-                return 1;
-            }
-
-            std::thread(receivePicoEncoders, readFd).detach();
-        }
 
     // Start the existing TLE updater and SGP4 propagator.
     std::thread tleThread(runTleUpdater, noradId);
@@ -452,7 +854,7 @@ if (newPrediction && current.predictionValid)
 
             // Existing correction interface.
             // Conscan does NOT update these values yet.
-            if (current.correctionValid)
+            if (dc::rfEnabled && current.correctionValid)
             {
                 targetAz += current.correctionAz;
                 targetEl += current.correctionEl;
@@ -483,6 +885,8 @@ if (newPrediction && current.predictionValid)
             {
                 if (targetEl >= 10.0)
                 {
+                    std::lock_guard<std::mutex> lock(picoIo);
+
                     if (!sendTargetsToPico(
                             picoFd, targetAz, targetEl))
                     {
