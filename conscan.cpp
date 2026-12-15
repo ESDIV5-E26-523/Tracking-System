@@ -532,8 +532,10 @@ void logPowerMeasurements(int sock)
         for (size_t i = 0; i < block.samples.size(); ++i)
         {
             file << block.firstSampleindex + i << ","
-                 << block.receiveTime << ","
-                 << block.samples[i] << "\n";
+                << std::fixed << std::setprecision(9)
+                << block.receiveTime << ","
+                << std::scientific << std::setprecision(12)
+                << block.samples[i] << "\n";
         }
 
         // Ensure all samples in this packet reach the CSV.
@@ -934,7 +936,9 @@ void runConscan(
     int phaseFd,
     double C,
     std::atomic_bool& running,
-    std::atomic_bool& processingEnabled)
+    std::atomic_bool& processingEnabled,
+    bool logSamples,
+    ScanOffsetHandler onScanOffset)
 {
     constexpr double powerRateHz = 100.0;
     constexpr double maxHistorySec = 30.0;
@@ -1233,11 +1237,11 @@ void runConscan(
             {
                 printf(
                     "CONSCAN | duration=%.3f s | N=%zu | "
-                    "p_m=%.5f | s_a=%+.5f | s_e=%+.5f\n",
-                    revolution.endTimeSec -
-                        revolution.startTimeSec,
+                    "p_m=%.12e W (%.2f dBm) | s_a=%+.5f | s_e=%+.5f\n",
+                    revolution.endTimeSec - revolution.startTimeSec,
                     revolution.samples.size(),
                     offset.p_m,
+                    offset.p_m > 0.0 ? 10.0 * std::log10(offset.p_m) + 30.0 : -INFINITY,
                     offset.s_a,
                     offset.s_e
                 );
@@ -1247,33 +1251,15 @@ void runConscan(
 
             // Construct the observed satellite direction:
             // actual antenna position + CONSCAN offsets.
-            if (dc::publishMeasuredScan(
-                    revolution.startTimeSec,
-                    revolution.endTimeSec,
-                    offset.s_a,
-                    offset.s_e))
+            // Pass the calculated offsets to the selected tracking mode
+            if (onScanOffset)
             {
-                printf("RF: observation stored\n");
+                onScanOffset(revolution, offset);
             }
-            else
-            {
-                printf("RF: encoder data unavailable\n");
             }
 
-
-            }
-            else
-            {
-                printf("CONSCAN | Invalid revolution discarded\n");        
-            }
-
-
-
-
-
-            // ------------------------------------------------
             // 4. Remove processed measurements.
-            // ------------------------------------------------
+
 
             auto powerEnd = std::lower_bound(
                 power.begin(),
