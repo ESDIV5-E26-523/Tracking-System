@@ -18,8 +18,11 @@ g++ -std=c++17 -O2 -pthread \
 
 
 Conscan only:
-./ground_host scan /dev/ESP_PORT_NAME
+./ground_host scan /dev/ESP_PORT_NAME  [--motors]
 
+maximum power azimuth tracking:
+./ground_host step [--motors]
+ 
 TLE tracking only:
 ./ground_host track 48970
 
@@ -44,6 +47,10 @@ differential correction:
 dc on
 dc off (restores original orbit )
 
+ports:
+ls /dev/ttyACM* /dev/ttyUSB*
+or by id:
+ls -l /dev/serial/by-id/
 
 Setup:
 Minimum 10 complete conical-scan revolutions before differential correction is attempted
