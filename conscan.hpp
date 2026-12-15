@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 #include <atomic>
+#include <functional>
 
 // One UDP packet of power measurements
 struct PowerBlock
@@ -51,6 +52,9 @@ struct ConscanOffset
     double s_e = 0.0;
 };
 
+using ScanOffsetHandler = std::function<void(const ScanRevolution&,
+                                             const ConscanOffset&)>;
+
 // UDP and serial communication
 int createUdpSocket(uint16_t port);
 bool receivePower(int sock, PowerBlock& block);
@@ -94,5 +98,7 @@ void runConscan(
     int phaseFd,
     double C,
     std::atomic_bool& running,
-    std::atomic_bool& processingEnabled
+    std::atomic_bool& processingEnabled,
+    bool logSamples,
+    ScanOffsetHandler onScanOffset
 );
