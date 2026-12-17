@@ -14,6 +14,7 @@
 #include <iostream>
 #include <termios.h>           // tcflush, TCIFLUSH
 #include <condition_variable>  // std::condition_variable
+#include <future>
 
 #include <algorithm>
 #include <cstdlib>
@@ -56,17 +57,13 @@ bool writeSerial(int fd, const char* data, size_t length)
     return true;
 }
 
-static bool requestPicoPosition(int fd, double& azDeg, double& mechanicalElDeg)
+static bool readPicoPosition(
+    int fd,
+    double& azDeg,
+    double& mechanicalElDeg,
+    unsigned long long& sampleUs)
 {
     using namespace std::chrono;
-
-    constexpr char request[] = "GET_POS\n";
-
-    // This descriptor has one reader in scan-only mode.
-    // Discard any old startup text or partial reply before the new request.
-    if (tcflush(fd, TCIFLUSH) != 0 ||
-        !writeSerial(fd, request, sizeof(request) - 1))
-        return false;
 
     const auto deadline = steady_clock::now() + milliseconds(300);
     std::string line;
@@ -114,7 +111,6 @@ static bool requestPicoPosition(int fd, double& azDeg, double& mechanicalElDeg)
 
             if (line.rfind("POS,", 0) == 0)
             {
-                unsigned long long sampleUs = 0;
                 char extra;
                 return std::sscanf(line.c_str(), "POS,%llu,%lf,%lf%c",
                                    &sampleUs, &azDeg, &mechanicalElDeg,
@@ -125,6 +121,215 @@ static bool requestPicoPosition(int fd, double& azDeg, double& mechanicalElDeg)
             }
 
             line.clear();
+        }
+    }
+}
+
+// Send a position request to the Pico
+static bool sendPositionRequest(int fd)
+{
+    constexpr char request[] = "GET_POS\n";
+
+    return tcflush(fd, TCIFLUSH) == 0 &&
+           writeSerial(fd, request, sizeof(request) - 1);
+}
+
+
+// Existing position request functionality for
+// scan, combined and step tracking
+static bool requestPicoPosition(
+    int fd,
+    double& azDeg,
+    double& mechanicalElDeg)
+{
+    unsigned long long sampleUs = 0;
+
+    return sendPositionRequest(fd) &&
+           readPicoPosition(
+               fd, azDeg, mechanicalElDeg, sampleUs
+           );
+}
+
+
+// Implemented in sgp4_tracking.cpp
+bool predictForLog(double unixSec, double& az, double& el);
+
+
+// Log predicted and measured antenna positions
+static void logTrack(int fd, int norad, std::mutex& picoIo)
+{
+    using namespace std::chrono;
+
+    const auto start = steady_clock::now();
+
+    // Generate a unique CSV filename for each test
+    const auto epoch = duration_cast<seconds>(
+        system_clock::now().time_since_epoch()
+    );
+
+    const auto name =
+        "track_" + std::to_string(norad) + "_" +
+        std::to_string(epoch.count()) + "_" +
+        std::to_string(getpid()) + ".csv";
+
+    std::ofstream csv(name);
+
+    // CSV column headers
+    csv << "elapsed_s,unix_s,pico_us,"
+           "predicted_az_deg,predicted_el_deg,"
+           "actual_az_deg,actual_el_deg,"
+           "az_error_deg,el_error_deg,rtt_ms"
+        << std::endl;
+
+    if (!csv)
+    {
+        std::perror("Cannot create tracking CSV");
+        return;
+    }
+
+    std::printf("Tracking CSV: %s\n", name.c_str());
+
+    csv << std::fixed;
+    csv.precision(6);
+
+    unsigned long long lastUs = 0;
+
+    bool missed = false;
+    double offset = 0.0;
+
+    auto next = start;
+
+    while (true)
+    {
+        // Request encoder measurements at 20 Hz
+        std::this_thread::sleep_until(next);
+
+        next = std::max(
+            next + milliseconds(50),
+            steady_clock::now()
+        );
+
+        // Wait until a valid SGP4 prediction exists
+        {
+            std::lock_guard<std::mutex> state(pointingMutex);
+
+            if (!pointing.predictionValid)
+                continue;
+        }
+
+        // Prevent simultaneous serial transmissions
+        std::unique_lock<std::mutex> writer(picoIo);
+
+        // Record request transmission time
+        const double tx = duration<double>(
+            steady_clock::now() - start
+        ).count();
+
+        if (!sendPositionRequest(fd))
+        {
+            std::perror("GET_POS write failed");
+            break;
+        }
+
+        // Allow motor commands while awaiting response
+        writer.unlock();
+
+        unsigned long long us = 0;
+
+        double az;
+        double mechanicalEl;
+
+        const bool ok = readPicoPosition(
+            fd, az, mechanicalEl, us
+        );
+
+        // Record response reception time
+        const double rx = duration<double>(
+            steady_clock::now() - start
+        ).count();
+
+        const double now = duration<double>(
+            system_clock::now().time_since_epoch()
+        ).count();
+
+        // Reject missing, repeated or excessively delayed measurements
+        if (!ok || us <= lastUs || rx - tx > 0.050)
+        {
+            std::fprintf(
+                stderr,
+                "LOG: Missing, stale or slow POS (%.1f ms)\n",
+                (rx - tx) * 1000.0
+            );
+
+            if (ok && us < lastUs)
+                lastUs = 0;
+
+            next = steady_clock::now()
+                 + milliseconds(missed ? 1000 : 50);
+
+            missed = true;
+
+            continue;
+        }
+
+        missed = false;
+
+        // Convert Pico timestamp to seconds
+        const double picoSec = us * 1e-6;
+
+        // Establish initial Pico-to-host clock offset
+        if (!lastUs)
+            offset = (tx + rx) / 2.0 - picoSec;
+
+        // Keep the estimated measurement time within
+        // the request and response interval
+        offset = std::clamp(
+            offset,
+            tx - picoSec,
+            rx - picoSec
+        );
+
+        lastUs = us;
+
+        // Estimated encoder measurement time
+        const double t = picoSec + offset;
+
+        // Convert measurement time to UTC Unix time
+        const double utc = now - (rx - t);
+
+        // Calculate satellite position at measurement time
+        double predictedAz;
+        double predictedEl;
+
+        if (!predictForLog(utc, predictedAz, predictedEl))
+            continue;
+
+        // Convert mechanical elevation to sky elevation
+        const double el = 90.0 + mechanicalEl;
+
+        // Normalize azimuth
+        az = std::fmod(az, 360.0);
+
+        if (az < 0.0)
+            az += 360.0;
+
+        // Store synchronized measurements and tracking errors
+        csv << t << ','
+            << utc << ','
+            << us << ','
+            << predictedAz << ','
+            << predictedEl << ','
+            << az << ','
+            << el << ','
+            << std::remainder(az - predictedAz, 360.0) << ','
+            << el - predictedEl << ','
+            << (rx - tx) * 1000.0
+            << std::endl;
+
+        if (!csv)
+        {
+            std::fprintf(stderr, "LOG: CSV write failed\n");
+            break;
         }
     }
 }
@@ -331,6 +536,13 @@ static int runStep(int argc, char** argv)
     // Maintain initial elevation throughout tracking
     double skyEl = 90.0 + mechanicalEl;
 
+    // Convert linear power to dBm for display
+    auto toDbm = [](double p)
+    {
+        return p > 0.0
+            ? 10.0 * std::log10(p) + 30.0
+            : -INFINITY;
+    };
 
     // Move antenna if requested and measure received power
     auto measure = [&](double targetAz, double targetEl,
@@ -414,8 +626,8 @@ static int runStep(int argc, char** argv)
         p = means[packetCount / 2];
 
         std::printf(
-            "STEP | AZ=%.3f EL_sky=%.3f P=%.8e\n",
-            az, 90 + el, p
+            "STEP | AZ=%.3f EL_sky=%.3f P=%.8e | %.2f dBm\n",
+            az, 90.0 + el, p, toDbm(p)
         );
 
         std::fflush(stdout);
@@ -426,14 +638,10 @@ static int runStep(int argc, char** argv)
 
 
     // Initial search direction and step size
-    double p;
+     double p;
 
-    // Independent search directions
-    double dirAz = 1.0;
-    double dirEl = 1.0;
-
-    // Start by searching in azimuth
-    bool searchAz = true;
+    // Start by searching in elevation
+    bool searchAz = false;
 
     // Measure initial received power
     do
@@ -446,41 +654,60 @@ static int runStep(int argc, char** argv)
     // Continuous step tracking
     for (;;)
     {
-        double trial;
-        double targetAz = center;
-        double targetEl = skyEl;
+        // Select active axis and step size
+        const double da = searchAz ? 1.0 : 0.0;
+        const double de = searchAz ? 0.0 : 1.0;
 
-        // Move one degree along the selected axis
-        if (searchAz)
-            targetAz += dirAz;
-        else
-            targetEl += dirEl;
+        // Require 10% improvement relative to starting power
+        const double threshold = 1.10 * p;
 
-        // Measure power at the new position
-        if (!measure(targetAz, targetEl, true, trial))
+        double plus, minus;
+
+        // Measure one degree in the positive direction
+        if (!measure(center + da, skyEl + de, true, plus))
             return fail("STEP | Measurement failed");
 
-        // Accept position if power increases by more than 10%
-        if (trial > 1.10 * p)
+        // Measure one degree in the negative direction
+        // relative to the original starting position
+        if (!measure(center - da, skyEl - de, true, minus))
+            return fail("STEP | Measurement failed");
+
+        // Determine which position provides the highest power
+        int dir = 0;
+
+        if (plus > threshold && plus > minus)
         {
-            center = targetAz;
-            skyEl = targetEl;
-            p = trial;
+            dir = 1;
+        }
+        else if (minus > threshold && minus > plus)
+        {
+            dir = -1;
+        }
+
+        // Update accepted antenna position
+        center += dir * da;
+        skyEl  += dir * de;
+
+        // Already at the negative measurement position
+        if (dir == -1)
+        {
+            p = minus;
         }
         else
         {
-            // Return to previous position
+            // Return to starting position or positive position
+            // Obtain reference power for the next axis
             if (!measure(center, skyEl, true, p))
                 return fail("STEP | Return failed");
-
-            // Reverse the selected search direction
-            if (searchAz)
-                dirAz = -dirAz;
-            else
-                dirEl = -dirEl;
         }
 
-        // Alternate between azimuth and elevation
+        // Print accepted antenna position
+        std::printf(
+            "KEEP | AZ=%.3f EL_mech=%.3f P=%.8e | %.2f dBm\n",
+            center, skyEl - 90.0, p, toDbm(p)
+        );
+
+        // Alternate between elevation and azimuth
         searchAz = !searchAz;
     }
 }
@@ -495,9 +722,9 @@ int main(int argc, char* argv[])
     {
         std::printf(
             "Usage:\n"
-            "  %s track <NORAD_ID> [--motors]\n"
-            "  %s scan <ESP32_PORT> [--motors]\n"
-            "  %s combined <NORAD_ID> <ESP32_PORT> [--motors]\n"
+            "  %s track <NORAD_ID> [--motors] [--log]\n"
+            "  %s scan <ESP32_PORT> [--motors] [--log]\n"
+            "  %s combined <NORAD_ID> <ESP32_PORT> [--motors] [--log]\n"
             "  %s step [--motors]\n",
             argv[0], argv[0], argv[0], argv[0]
         );
@@ -510,6 +737,91 @@ int main(int argc, char* argv[])
     }
 
     const std::string mode = argv[1];
+
+    // Analyse recorded motor logs for settling time
+    if (mode == "settle")
+    {
+        if (argc != 4) return 1;
+
+        const std::string axis = argv[2];
+        const double ppd = std::atof(argv[3]);
+
+        if ((axis != "AZ" && axis != "EL") ||
+            !(ppd > 0) || !std::isfinite(ppd))
+            return 1;
+
+        std::string line;
+
+        double t, az, el, azRef, elRef;
+        double last = -1;
+        double start = -1;
+        double target = 0;
+        double entry = -1;
+
+        bool gap = false;
+
+        // Print result for the completed movement
+        auto report = [&]
+        {
+            if (start < 0) return;
+
+            std::printf("Target %.3f deg | observed %.2f s | ",
+                        target / ppd, (last - start) / 1e6);
+
+            if (gap)
+                std::puts("Check sample gap");
+            else if (entry < 0)
+                std::puts("Unsettled");
+            else
+                std::printf("Settling %.3f s\n",
+                            (entry - start) / 1e6);
+        };
+
+        // Read existing Pico motor log
+        while (std::getline(std::cin, line))
+        {
+            if (std::sscanf(line.c_str(),
+                            "%lf;%lf;%lf;%lf;%lf",
+                            &t, &az, &el, &azRef, &elRef) != 5)
+                continue;
+
+            double ref = axis == "AZ" ? azRef : elRef;
+            double pos = axis == "AZ" ? az : el;
+
+            // Detect a new commanded position
+            if (last >= 0 && ref != target)
+            {
+                report();
+
+                start = t;
+                entry = -1;
+                gap = false;
+            }
+
+            // Detect missing samples at nominal 50 Hz
+            if (last >= 0 && (t <= last || t - last > 35000))
+                gap = true;
+
+            target = ref;
+            last = t;
+
+            // Reset settling timestamp if outside tolerance
+            if (std::abs(target - pos) > 0.32 * ppd)
+                entry = -1;
+
+            // Record entry into tolerance
+            else if (entry < 0)
+                entry = t;
+        }
+
+        report();
+
+        if (start < 0)
+            std::puts("No target change found. Log before moving.");
+
+        return start < 0 ? 1 : 0;
+    }
+
 
     // Received power based step tracking
     if (mode == "step")
@@ -540,18 +852,26 @@ int main(int argc, char* argv[])
 
     bool enableMotorCommands = false;
     bool logSamples = false;
+    bool trackLog = false;
 
     for (int i = requiredArgs; i < argc; ++i)
     {
         const std::string option = argv[i];
 
-        if (option == "--motors")
-            enableMotorCommands = true;
-        else
-        {
-            usage();
-            return 1;
-        }
+    if (option == "--motors")
+        enableMotorCommands = true;
+
+    else if (option == "--log")
+    {
+        trackLog = (mode == "track");
+        logSamples = scanning;
+    }
+
+    else
+    {
+        usage();
+        return 1;
+}
     }
 
     // --------------------------------------------------------
@@ -609,7 +929,8 @@ int main(int argc, char* argv[])
         }
     }
 
-    if (scanning || enableMotorCommands)
+    // Pico Access
+    if (scanning || enableMotorCommands || trackLog)
     {
         // Use a virtual Pico port for testing when specified.
         // Otherwise use the real Pico USB serial port.
@@ -792,6 +1113,19 @@ int main(int argc, char* argv[])
     // Start the existing TLE updater and SGP4 propagator.
     std::thread tleThread(runTleUpdater, noradId);
     std::thread sgp4Thread(runSgp4, noradId);
+    // Optional TLE tracking logger
+    std::thread logThread;
+
+    if (trackLog)
+    {
+        logThread = std::thread(
+            logTrack,
+            picoFd,
+            noradId,
+            std::ref(picoIo)
+        );
+    }
+
 
     bool motorsActive = enableMotorCommands;
 
