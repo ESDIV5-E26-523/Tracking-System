@@ -12,8 +12,8 @@
 #include <mutex>
 #include <poll.h>
 #include <iostream>
-#include <termios.h>           // tcflush, TCIFLUSH
-#include <condition_variable>  // std::condition_variable
+#include <termios.h>           
+#include <condition_variable>  
 #include <future>
 
 #include <algorithm>
@@ -135,8 +135,7 @@ static bool sendPositionRequest(int fd)
 }
 
 
-// Existing position request functionality for
-// scan, combined and step tracking
+// Existing position request functionality for scan, combined and step tracking
 static bool requestPicoPosition(
     int fd,
     double& azDeg,
@@ -153,6 +152,10 @@ static bool requestPicoPosition(
 
 // Implemented in sgp4_tracking.cpp
 bool predictForLog(double unixSec, double& az, double& el);
+
+
+static std::chrono::steady_clock::time_point lastTrackWrite{};
+
 
 
 // Log predicted and measured antenna positions
@@ -220,6 +223,13 @@ static void logTrack(int fd, int norad, std::mutex& picoIo)
         // Prevent simultaneous serial transmissions
         std::unique_lock<std::mutex> writer(picoIo);
 
+        // Allow the Pico to finish processing motor commands
+        if (steady_clock::now() - lastTrackWrite < milliseconds(140))
+            continue;
+
+        // Schedule the next encoder request
+        next = std::max(next, lastTrackWrite + milliseconds(350));
+
         // Record request transmission time
         const double tx = duration<double>(
             steady_clock::now() - start
@@ -281,8 +291,7 @@ static void logTrack(int fd, int norad, std::mutex& picoIo)
         if (!lastUs)
             offset = (tx + rx) / 2.0 - picoSec;
 
-        // Keep the estimated measurement time within
-        // the request and response interval
+        // Keep the estimated measurement time within the request and response interval
         offset = std::clamp(
             offset,
             tx - picoSec,
@@ -391,92 +400,11 @@ bool sendTargetsToPico(int fd, double az, double el)
 
 
 
-// DEBUG
-/* int main()
-{
-    // Reads tle.txt, initializes SGP4, and continuously
-    // prints predicted AZ/EL and range every 500 ms.
-    runSgp4();
-
-    return 0;
-} */
 
 
 double currentJulianDate();
 
-// Receive timestamped antenna angle from the Pico.
-// Format: POS,<timestamp_us>,<az_enc>,<el_enc>
-/* void receivePicoEncoders(int fd)
-{
-    FILE* input = fdopen(fd, "r");
 
-    if (!input)
-    {
-        close(fd);
-        return;
-    }
-
-    char line[128];
-
-    bool first = true;
-    unsigned long long firstPicoUs = 0;
-    unsigned long long lastPicoUs = 0;
-    double firstHostTime = 0.0;
-
-    while (fgets(line, sizeof(line), input))
-    {
-
-        static int rawCount = 0;
-
-        if (rawCount++ < 5)
-            std::printf("PICO RAW: %s", line);
-
-        unsigned long long picoUs;
-        double azDeg, elDeg;
-
-        if (std::sscanf(
-                line, "POS,%llu,%lf,%lf",
-                &picoUs, &azDeg, &elDeg) != 3)
-            continue;
-
-        static int parsedCount = 0;
-
-        if (++parsedCount % 100 == 1)
-        {
-            std::printf(
-                "PICO PARSED | AZ=%.3f | EL=%.3f\n",
-                azDeg, elDeg
-            );
-        }
-
-        if (!std::isfinite(azDeg) || !std::isfinite(elDeg))
-            continue;
-
-
-        double received =
-            std::chrono::duration<double>(
-                std::chrono::steady_clock::now()
-                    .time_since_epoch()
-            ).count();
-
-        if (first || picoUs < lastPicoUs)
-        {
-            firstPicoUs = picoUs;
-            firstHostTime = received;
-            first = false;
-        }
-
-        lastPicoUs = picoUs;
-
-        // Approximate measurement time in host coordinates.
-        double t = firstHostTime +
-            static_cast<double>(picoUs - firstPicoUs) / 1e6;
-
-        dc::rememberEncoder(t, azDeg, 90.0 - elDeg);
-    }
-
-    fclose(input);
-} */
 
 static int runStep(int argc, char** argv)
 {
@@ -714,10 +642,8 @@ static int runStep(int argc, char** argv)
 
 int main(int argc, char* argv[])
 {
-    // --------------------------------------------------------
+ 
     // 1. Select ground-station operating mode.
-    // --------------------------------------------------------
-
     const auto usage = [&]()
     {
         std::printf(
@@ -874,10 +800,8 @@ int main(int argc, char* argv[])
 }
     }
 
-    // --------------------------------------------------------
-    // 2. Read NORAD ID only when tracking is enabled.
-    // --------------------------------------------------------
 
+    // 2. Read NORAD ID only when tracking is enabled.
     int noradId = 0;
 
     if (tracking)
@@ -900,10 +824,8 @@ int main(int argc, char* argv[])
         std::printf("Selected NORAD ID: %d\n", noradId);
     }
 
-    // --------------------------------------------------------
-    // 3. Open only the hardware required by this mode.
-    // --------------------------------------------------------
 
+    // 3. Open only the hardware required by this mode.
     int powerSock = -1;
     int phaseFd = -1;
     int picoFd = -1;
@@ -948,31 +870,24 @@ int main(int argc, char* argv[])
         }
     }
 
-    // TEST scaling factor only.
-    // No physical antenna calibration has been performed.
+    // Calibration Factors
     constexpr double hpbwDeg = 3.2;
     const double mu = 4.0 * std::log(2.0);
     const double p0 = 0.000001845;  // Reference power level (W)
-    const double scanRadiusDeg = 0.25;  // Scan radius (degrees)
+    const double scanRadiusDeg = 0.297;  // Scan radius (degrees)
 
 
     const double C_scan =
         2.0 * p0 * mu * scanRadiusDeg / (hpbwDeg * hpbwDeg);
 
-/*     const double C_scan =
-        2.0 * p0 * mu * scanRadiusDeg / (hpbwDeg * hpbwDeg)
-        * std::exp(-mu * scanRadiusDeg * scanRadiusDeg
-                / (hpbwDeg * hpbwDeg)); */
 
     std::atomic_bool scanRunning{true};
     // Scan-only mode starts processing immediately.
     // Combined mode waits for an explicit scan command.
     std::atomic_bool scanEnabled{mode == "scan"};
 
-    // --------------------------------------------------------
-    // MODE A: CONSCAN ONLY
-    // --------------------------------------------------------
 
+    // MODE A: CONSCAN ONLY
         if (!tracking)
         {
             std::puts("Mode: CONSCAN only");
@@ -1035,11 +950,7 @@ int main(int argc, char* argv[])
     return 0;
         }
 
-    // --------------------------------------------------------
     // MODE B/C: TRACKING, optionally with CONSCAN
-    // --------------------------------------------------------
-
-
     std::mutex picoIo;
     std::thread scanThread;
 
@@ -1131,10 +1042,12 @@ int main(int argc, char* argv[])
 
     uint64_t lastGeneration = 0;
 
-    // --------------------------------------------------------
-    // 4. Main SGP4 target loop.
-    // --------------------------------------------------------
+    // Maintain continuous azimuth across revolutions
+    bool haveAzRef = false;
+    double azRef = 0.0;
 
+
+    // 4. Main SGP4 target loop.
     while (true)
     {
         // If the ESP32 disconnects, stop the scan task
@@ -1220,30 +1133,63 @@ if (newPrediction && current.predictionValid)
                 if (targetEl >= 10.0)
                 {
                     std::lock_guard<std::mutex> lock(picoIo);
-
-                    if (!sendTargetsToPico(
-                            picoFd, targetAz, targetEl))
+                
+                    // Limit TLE-only motor commands to approximately 5 Hz
+                    if (mode == "track")
                     {
-                        std::printf(
-                            "Motor communication failed; "
-                            "disabling further commands\n"
-                        );
+                        const auto t = std::chrono::steady_clock::now();
 
-                        motorsActive = false;
+                        if (t - lastTrackWrite < std::chrono::milliseconds(180))
+                            continue;
+
+                        lastTrackWrite = t;
                     }
+
+
+        double unusedEl;
+
+        // Read actual antenna position at the start of each pass
+        if (!haveAzRef &&
+            !requestPicoPosition(picoFd, azRef, unusedEl))
+        {
+            std::puts("GET_POS failed, skipping motor update");
+        }
+        else
+        {
+            // Select the nearest equivalent azimuth
+            const double motorAz =
+                azRef + std::remainder(targetAz - azRef, 360.0);
+
+            if (sendTargetsToPico(picoFd, motorAz, targetEl))
+            {
+                // Preserve continuous azimuth for the next update
+                azRef = motorAz;
+                haveAzRef = true;
+            }
+            else
+            {
+                std::puts("Motor communication failed, disabling commands");
+                motorsActive = false;
+            }
+        }
+
                 }
-                else
-                {
-                    std::printf(
-                        "Target below horizon; not sending\n"
-                    );
-                }
+
+else
+{
+    // Read antenna position again when the next pass starts
+    haveAzRef = false;
+
+    std::printf(
+        "Target below horizon; not sending\n"
+    );
+}
+
             }
         }
 
 
         // Check whether the operator entered a command.
-        // poll() avoids blocking the continuous SGP4 target loop.
         if (scanning)
         {
             pollfd input{STDIN_FILENO, POLLIN, 0};
