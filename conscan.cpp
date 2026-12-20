@@ -23,6 +23,7 @@
 #include <iterator>
 #include <poll.h>
 #include <atomic>
+#include <future>
 
 
 #include <string>    
@@ -62,14 +63,11 @@ struct PhaseReceiver {
 
 constexpr double PI = 3.141592653589793;
 constexpr double TWO_PI = 2 * PI;
-constexpr double powerDelaySec = 0.0;
-
-
+constexpr double powerDelaySec = 0.0; // not used
 
 
 
 // Unwrap phase for contionous revolution tracking
-
 bool unwrapPhase(
     const std::vector<TimedPhase>& phase,
     std::vector<double>& unwrapped)
@@ -160,7 +158,6 @@ bool synchronizeMeasurements(
         return false;
 
     // 1. Convert wrapped phase values into continuous angles.
-    // Example: 358, 359, 0, 1 -> 358, 359, 360, 361
     std::vector<double> unwrapped;
 
     if (!unwrapPhase(phase, unwrapped))
@@ -676,8 +673,7 @@ bool collectScanRevolution(
             unwrapped[i] - unwrapped[i - 1];
 
 
-        // Permit small negative phase fluctuations caused by
-        // measurement noise or encoder quantization.
+        // Permit small negative phase fluctuations caused by measurement noise or encoder quantization.
         constexpr double PHASE_TOLERANCE = PI / 180.0; // 1 degree
 
         if (dt <= 0.0 ||
@@ -949,14 +945,43 @@ void runConscan(
         return;
     }
 
+    // Optional conical scan measurement logging
+    std::ofstream csv;
+
+    std::future<void> pendingWrite;
+
+    unsigned long long turn = 0;
+
+    double t0 = 0.0;
+
+    if (logSamples)
+    {
+        // Generate unique filename for each test
+        const auto id =
+            std::chrono::system_clock::now()
+            .time_since_epoch().count();
+
+        csv.open("conscan_" + std::to_string(id) + ".csv");
+
+        // CSV column headers
+        csv << "time_s,turn,phase_deg,power_linear,"
+            "mean_linear,z_k\n"
+            << std::setprecision(12);
+
+        if (!csv)
+        {
+            std::perror("Cannot create conical scan CSV");
+            logSamples = false;
+        }
+    }
+
     std::vector<TimedPower> power;
     std::vector<TimedPhase> phase;
 
     std::mutex phaseMutex;
 
-    // --------------------------------------------------------
+
     // 1. Continuously receive ESP32 phase measurements.
-    // --------------------------------------------------------
     std::atomic_bool scanActive{false};
     std::thread phaseThread([&]()
     {
@@ -1091,10 +1116,7 @@ void runConscan(
         running.store(false);
     });
 
-    // --------------------------------------------------------
     // 2. Continuously receive GNU Radio power measurements.
-    // --------------------------------------------------------
-
     PowerBlock block;
 
     bool firstPower = true;
@@ -1164,10 +1186,8 @@ void runConscan(
         }
 
 
-        // ----------------------------------------------------
-        // 3. Process all available complete revolutions.
-        // ----------------------------------------------------
 
+        // 3. Process all available complete revolutions.
         while (running.load())
         {
             std::vector<TimedPhase> phaseSnapshot;
@@ -1185,14 +1205,13 @@ void runConscan(
         {
             // If more than two full scan periods have accumulated
             // without completing a revolution, discard old data.
-            // This prevents one bad phase sample from blocking
-            // processing until the 30-second history expires.
+            // This prevents one bad phase sample from blocking processing until the 30-second history expires.
             if (phaseSnapshot.size() >= 3 &&
                 phaseSnapshot.back().timeSec -
-                phaseSnapshot.front().timeSec > 5.0)
+                phaseSnapshot.front().timeSec > 15.0) // RPM specific
             {
                 const double cutoff =
-                    phaseSnapshot.back().timeSec - 2.5;
+                    phaseSnapshot.back().timeSec - 7.5; // RPM specific
 
                 {
                     std::lock_guard<std::mutex> lock(phaseMutex);
@@ -1223,8 +1242,7 @@ void runConscan(
         }
 
 
-            // Do not process the revolution until the SDR power
-            // stream has reached its ending timestamp.
+            // Do not process the revolution until the SDR power stream has reached its ending timestamp.
             if (power.empty() ||
                 power.back().timeSec < revolution.endTimeSec)
                 break;
@@ -1256,11 +1274,58 @@ void runConscan(
             {
                 onScanOffset(revolution, offset);
             }
+
+        // Log synchronized power and phase measurements
+        if (logSamples)
+        {
+            // Establish time reference at first measurement
+            if (++turn == 1)
+            {
+                t0 = revolution.samples.front().time;
             }
 
+            // Only start writing if the previous write has finished
+            if (!pendingWrite.valid() ||
+                pendingWrite.wait_for(std::chrono::seconds(0)) ==
+                    std::future_status::ready)
+            {
+                try
+                {
+                    // Write a copy of the measurements asynchronously
+                    pendingWrite = std::async(
+                        std::launch::async,
+
+                        [&csv, turn, t0,
+                        mean = offset.p_m,
+                        samples = revolution.samples]()
+                        {
+                            for (const auto& s : samples)
+                            {
+                                csv << s.time - t0 << ','
+                                    << turn << ','
+                                    << s.phaseRad * 180.0 / PI << ','
+                                    << s.power << ','
+                                    << mean << ','
+                                    << s.power - mean << '\n';
+                            }
+
+                            // Save completed revolution to disk
+                            csv.flush();
+                        }
+                    );
+                }
+                catch (...)
+                {
+                    // Disable logging if the writer cannot start
+                    logSamples = false;
+                }
+            }
+        }
+
+            }
+
+
             // 4. Remove processed measurements.
-
-
             auto powerEnd = std::lower_bound(
                 power.begin(),
                 power.end(),
@@ -1293,10 +1358,8 @@ void runConscan(
             }
         }
 
-        // ----------------------------------------------------
-        // 5. Bound memory usage if a revolution is incomplete.
-        // ----------------------------------------------------
 
+        // 5. Bound memory usage if a revolution is incomplete.
         auto now = std::chrono::steady_clock::now();
 
         double cutoff =
@@ -1334,10 +1397,7 @@ void runConscan(
         }
     }
 
-    // --------------------------------------------------------
     // 6. Stop and join the phase acquisition thread.
-    // --------------------------------------------------------
-
     running.store(false);
     phaseThread.join();
 
