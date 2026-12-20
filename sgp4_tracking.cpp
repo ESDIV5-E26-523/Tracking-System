@@ -6,9 +6,9 @@
 #include <cmath>
 #include <fstream>
 #include <string>
-#include <chrono>   // Timing the tracking loop
-#include <thread>   // Periodic waiting
-#include <random>   // Simulated orbital corrections
+#include <chrono>   
+#include <thread>   
+#include <random>   
 #include <ctime>
 #include <vector>
 #include <algorithm>
@@ -88,13 +88,12 @@ bool parseTLE(const std::string& line1, const std::string& line2, Orbit& orbit)
         orbit.ndot = rec.ndot; // Preserved TLE field
         orbit.nddot = rec.nddot; // Preserved TLE field
 
-        return true; // Successfully parsed TLE and extracted orbital parameters
+        return true; 
 
 }
 
 
 // 2. Initialize SGP4 from orbital variables
-   // not from TLE text, but from the extracted orbital parameters in the Orbit struct
 bool initializeSGP4(const Orbit& orbit, elsetrec& model) 
 {
     if (!std::isfinite(orbit.e) ||
@@ -126,19 +125,17 @@ bool initializeSGP4(const Orbit& orbit, elsetrec& model)
         return false; // Failed to initialize SGP4
 
     model = fresh;
-    return true; // Successfully initialized SGP4 with orbital parameters
+    return true; 
 
 
 }
 
 
-// 3. Propagate the orbit using SGP4 to x amount of minutes since the epoch of the TLE
-//    relative to the epoch of the orbit
+// 3. Propagate the orbit using SGP4 to x amount of minutes since the epoch of the TLE elative to the epoch of the orbit
 bool propagate(const elsetrec& model, double minutesSinceEpoch, double r[3], double v[3])
 {
     // SGP4 modifies its internal record.
-    // Use a copy so each prediction starts from
-    // the same initialized model.
+    // Use a copy so each prediction starts from the same initialized model.
     elsetrec working = model;
 
     return SGP4Funcs::sgp4(
@@ -212,8 +209,7 @@ lookAngles calculateAzEl(const double r[3], double jdut1)
 
 }
 
-// Predict azimuth and elevation for any orbital state
-// at a specified observation time (Julian Date).
+// Predict azimuth and elevation for any orbital state at a specified observation time (Julian Date).
 bool predictAzEl(
     const Orbit& orbit,
     double observationJD,
@@ -248,6 +244,41 @@ bool predictAzEl(
            std::isfinite(result.range);
 }
 
+// Copy of the active TLE for tracking measurements
+static Orbit trackLogOrbit{};
+
+
+// Calculate predicted satellite position at the
+// timestamp of an encoder measurement
+bool predictForLog(double unixSec, double& az, double& el)
+{
+    Orbit orbit;
+
+    // Obtain a copy of the active orbital parameters
+    {
+        std::lock_guard<std::mutex> lock(pointingMutex);
+
+        if (!pointing.predictionValid)
+            return false;
+
+        orbit = trackLogOrbit;
+    }
+
+    // Convert Unix time to Julian Date
+    const double jd = 2440587.5 + unixSec / 86400.0;
+
+    lookAngles angles{};
+
+    // Reuse existing SGP4 propagation function
+    if (!predictAzEl(orbit, jd, angles))
+        return false;
+
+    az = angles.azimuth;
+    el = angles.elevation;
+
+    return true;
+}
+
 
 
 // Difference between observed and SGP4-predicted direction.
@@ -258,8 +289,7 @@ struct Residual
 };
 
 
-// Calculate the angular residual between an observation
-// and the predicted direction from an orbital state.
+// Calculate the angular residual between an observation and the predicted direction from an orbital state.
 bool calculateResidual(
     const Orbit& orbit,
     const Observation& observation,
@@ -712,56 +742,7 @@ bool differentialCorrection(
 }
 
 
-/* void applyRandomCorrection(Orbit& corrected, elsetrec& model,
-                           std::mt19937& rng)
-{
-    // Random changes to the six orbital elements.
-    std::uniform_real_distribution<double> random(-1.0, 1.0);
 
-    auto delta = [&](double amplitude) {
-        return random(rng) * amplitude;
-    };
-
-    // Start from the PREVIOUSLY corrected orbit.
-    Orbit candidate = corrected;
-
-    // Apply small random corrections.
-    const double angleStep = 0.002 * PI / 180.0;
-
-    candidate.i     += delta(angleStep);
-    candidate.Omega += delta(angleStep);
-    candidate.e     += delta(1e-7);
-    candidate.omega += delta(angleStep);
-    candidate.M     += delta(angleStep);
-    candidate.n     += delta(1e-8);
-
-    // Validate the candidate and initialize its SGP4 model.
-    if (candidate.i < 0.0 || candidate.i > PI)
-    {
-        std::printf("Correction rejected\n");
-        return;
-    }
-
-    elsetrec newModel{};
-
-    if (!initializeSGP4(candidate, newModel))
-    {
-        std::printf("Correction rejected\n");
-        return;
-    }
-
-    // Keep the new orbit and SGP4 model together.
-    corrected = candidate;
-    model = newModel;
-
-    std::printf("\nOrbital correction applied\n");
-    std::printf("  i     = %.8f rad\n", corrected.i);
-    std::printf("  Omega = %.8f rad\n", corrected.Omega);
-    std::printf("  e     = %.10f\n", corrected.e);
-    std::printf("  omega = %.8f rad\n", corrected.omega);
-    std::printf("  M     = %.8f rad\n", corrected.M);
-    std::printf("  n     = %.10f rad/min\n\n", corrected.n);
-} */
 
 // Current UTC time as a Julian Date.
 double currentJulianDate(){
@@ -858,7 +839,7 @@ bool updateOrbit(
 
 
 
-// NEW
+
 void trackingTask(int noradId)
 {
     using namespace std::chrono;
@@ -867,11 +848,11 @@ void trackingTask(int noradId)
     constexpr int TLE_CHECK_INTERVAL_MS = 5000;
 
     // Original orbital parameters extracted from the latest TLE.
-    // These are never modified by differential correction.
+    // these are never modified by differential correction.
     Orbit original{};
 
     // Active orbital parameters.
-    // Differential correction will update these.
+    // Differential correction should update these.
     Orbit corrected{};
 
     // Active initialized SGP4 model
@@ -896,10 +877,8 @@ void trackingTask(int noradId)
     {
         bool orbitUpdated = false;
 
-        // -----------------------------------
-        // 1. Check for newer TLE periodically
-        // -----------------------------------
 
+        // 1. Check for newer TLE periodically
         if (steady_clock::now() >= nextTleCheck)
         {
             orbitUpdated = updateOrbit(
@@ -925,10 +904,8 @@ void trackingTask(int noradId)
                 + milliseconds(TLE_CHECK_INTERVAL_MS);
         }
 
-        // -----------------------------------
-        // Differential correction
-        // -----------------------------------
 
+        // Differential correction
         const bool dcEnabled = dc::enabled.load();
 
         // Restore the original TLE when DC is disabled.
@@ -1018,10 +995,8 @@ void trackingTask(int noradId)
 
 
 
-        // -----------------------------------
-        // CONSCAN fine-pointing correction
-        // -----------------------------------
 
+        // CONSCAN fine-pointing correction
         double rfAz = 0.0;
         double rfEl = 0.0;
         bool rfValid = false;
@@ -1041,7 +1016,7 @@ void trackingTask(int noradId)
 
             // Only use recent RF measurements.
             if (ageSec >= 0.0 &&
-                ageSec <= 6.0 &&
+                ageSec <= 10.0 &&  // RPM specific
                 calculateResidual(corrected, latest, residual))
             {
                 // Convert azimuth coordinate error into
@@ -1071,25 +1046,16 @@ void trackingTask(int noradId)
         }
 
 
-        // -----------------------------------
+
         // 2. Calculate time since TLE epoch
-        // -----------------------------------
-
-        
-        // Predict the satellite slightly into the future.
-        // TEST: Lookahead to help the antenna follow a moving target.
-        constexpr double LOOKAHEAD_SECONDS = 2.0;
-
         
         double jd = currentJulianDate();
 
         double minutesSinceEpoch =
             (jd - corrected.epochJD) * 1440.0;
 
-        // -----------------------------------
-        // 3. Propagate active orbit
-        // -----------------------------------
 
+        // 3. Propagate active orbit
         double r[3], v[3];
 
         if (propagate(model, minutesSinceEpoch, r, v))
@@ -1097,9 +1063,8 @@ void trackingTask(int noradId)
             // Calculate predicted satellite direction
             lookAngles angles = calculateAzEl(r, jd);
 
-            // -----------------------------------
+
             // 4. Publish updated pointing state
-            // -----------------------------------
 
             {
                 std::lock_guard<std::mutex> lock(pointingMutex);
@@ -1108,6 +1073,10 @@ void trackingTask(int noradId)
                 pointing.predictedAz = angles.azimuth;
                 pointing.predictedEl = angles.elevation;
                 pointing.predictionValid = true;
+
+                // Update the orbital parameters available to the logger
+                if (orbitUpdated)
+                    trackLogOrbit = original;
 
                 // CONSCAN supplies the remaining pointing correction.
                 pointing.correctionAz = rfAz;
@@ -1154,9 +1123,8 @@ void trackingTask(int noradId)
         // Notify the main thread of the updated state
         pointingCV.notify_one();
         
-        // -----------------------------------
+
         // 5. Wait until next propagation
-        // -----------------------------------
 
         nextUpdate += milliseconds(TRACK_INTERVAL_MS);
 
@@ -1170,7 +1138,7 @@ void trackingTask(int noradId)
 
 
 
-// NEW
+
 void runSgp4(int noradId)
 {
     trackingTask(noradId);
